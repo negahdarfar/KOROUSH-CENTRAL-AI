@@ -14,7 +14,7 @@ class TenantKeyCreateRequest(BaseModel):
     user_id: str = Field(min_length=1, max_length=128)
     team_id: str = Field(min_length=1, max_length=128)
     repositories: list[str] = Field(min_length=1, max_length=50)
-    scopes: list[str] = Field(default_factory=lambda: ["inference:chat"], max_length=5)
+    scopes: list[str] = Field(default_factory=lambda: ["inference:chat"], max_length=9)
 
 
 def _require_admin(key: str | None) -> None:

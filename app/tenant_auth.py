@@ -1,10 +1,12 @@
-"""Hashed, team-scoped API keys for tenant inference access.
+"""Team-scoped tenant keys with optional stateless HMAC-signed identities.
 
-Keys are shown once at creation. Only HMAC-SHA256 digests are persisted.
-This module deliberately does not replace the operator ALLOWED_REPOS boundary.
+Stateful mode persists only HMAC-SHA256 digests. Stateless mode keeps identity
+claims in the signed bearer token so ephemeral deployments can revalidate keys.
+Neither mode replaces the operator ALLOWED_REPOS boundary.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -13,6 +15,7 @@ import re
 import secrets
 import sqlite3
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +31,122 @@ def _pepper() -> bytes:
     if len(value) < 32:
         raise RuntimeError("TENANT_AUTH_PEPPER must contain at least 32 characters; tenant authentication is disabled")
     return value.encode("utf-8")
+
+
+def _stateless_enabled() -> bool:
+    configured = os.getenv("TENANT_AUTH_STATELESS")
+    if configured is not None:
+        return configured.strip().lower() in {"1", "true", "yes", "on"}
+    # Railway has ephemeral local storage unless a Volume is attached. Default
+    # to portable signed keys there; local/test deployments retain stateful mode.
+    return bool(os.getenv("RAILWAY_SERVICE_ID"))
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def _unb64url(value: str) -> bytes:
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+
+def _stateless_key(*, key_id: str, user_id: str, team_id: str,
+                   repositories: list[str], scopes: list[str]) -> str:
+    """Create a self-contained key whose signed identity survives ephemeral-disk resets."""
+    claims = {
+        "v": 1,
+        "kid": key_id,
+        "uid": user_id,
+        "tid": team_id,
+        "repos": repositories,
+        "scp": scopes,
+        "iat": int(datetime.now(timezone.utc).timestamp()),
+    }
+    payload = _b64url(json.dumps(claims, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    signed = "kor_v1." + payload
+    signature = _b64url(hmac.new(_pepper(), signed.encode("ascii"), hashlib.sha256).digest())
+    return signed + "." + signature
+
+
+def _decode_stateless_key(raw_key: str) -> dict[str, Any] | None:
+    parts = raw_key.split(".")
+    if len(parts) != 3 or parts[0] != "kor_v1":
+        return None
+    signed = parts[0] + "." + parts[1]
+    expected = _b64url(hmac.new(_pepper(), signed.encode("ascii"), hashlib.sha256).digest())
+    if not hmac.compare_digest(expected, parts[2]):
+        return None
+    try:
+        claims = json.loads(_unb64url(parts[1]).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(claims, dict) or claims.get("v") != 1:
+        return None
+    key_id, user, team = claims.get("kid"), claims.get("uid"), claims.get("tid")
+    repos, scopes, issued_at = claims.get("repos"), claims.get("scp"), claims.get("iat")
+    if not isinstance(key_id, str) or not re.fullmatch(r"[A-Fa-f0-9-]{36}", key_id):
+        return None
+    if not isinstance(user, str) or not user or len(user) > 128:
+        return None
+    if not isinstance(team, str) or not team or len(team) > 128:
+        return None
+    if not isinstance(repos, list) or not 1 <= len(repos) <= 50 or not all(isinstance(item, str) for item in repos):
+        return None
+    if not isinstance(scopes, list) or not scopes or not all(isinstance(item, str) for item in scopes):
+        return None
+    if isinstance(issued_at, bool) or not isinstance(issued_at, int) or issued_at > int(datetime.now(timezone.utc).timestamp()) + 60:
+        return None
+    repository_pattern = re.compile(
+        r"[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?/"
+        r"[a-z0-9](?:[a-z0-9._-]{0,98}[a-z0-9])?"
+    )
+    supported = {"inference:chat", "jobs:enqueue", "jobs:read", "evidence:write", "evidence:read", "registry:read", "events:publish", "events:consume", "events:read"}
+    normalized_repos = sorted({item.strip().lower() for item in repos})
+    normalized_scopes = sorted(set(scopes))
+    if normalized_repos != repos or any(not repository_pattern.fullmatch(item) or item.endswith(".git") for item in repos):
+        return None
+    if normalized_scopes != scopes or not set(scopes).issubset(supported):
+        return None
+    return {
+        "key_id": key_id,
+        "user_id": user,
+        "team_id": team,
+        "repositories": repos,
+        "scopes": scopes,
+    }
+
+
+def _rehydrate_stateless_identity(identity: dict[str, Any], raw_key: str) -> bool:
+    """Best-effort runtime registry for job authorization and same-run revocation."""
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        for repo in identity["repositories"]:
+            row = conn.execute("SELECT team_id FROM tenant_repositories WHERE repository=?", (repo,)).fetchone()
+            if row and row["team_id"] != identity["team_id"]:
+                conn.rollback()
+                return False
+            conn.execute("INSERT OR IGNORE INTO tenant_repositories(repository,team_id) VALUES(?,?)",
+                         (repo, identity["team_id"]))
+        existing = conn.execute("SELECT key_hash,revoked_at FROM tenant_api_keys WHERE key_id=?",
+                                (identity["key_id"],)).fetchone()
+        if existing and existing["revoked_at"]:
+            conn.rollback()
+            return False
+        if existing and not hmac.compare_digest(existing["key_hash"], _digest(raw_key)):
+            conn.rollback()
+            return False
+        conn.execute(
+            """INSERT OR IGNORE INTO tenant_api_keys
+            (key_id,key_hash,key_prefix,user_id,team_id,repositories_json,scopes_json)
+            VALUES(?,?,?,?,?,?,?)""",
+            (identity["key_id"], _digest(raw_key), raw_key[:12], identity["user_id"],
+             identity["team_id"], json.dumps(identity["repositories"]), json.dumps(identity["scopes"])),
+        )
+        conn.commit()
+        return True
+    finally:
+        conn.close()
 
 
 def _connect() -> sqlite3.Connection:
@@ -65,6 +184,31 @@ def _digest(raw_key: str) -> str:
     return hmac.new(_pepper(), raw_key.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
+def _store_key(identity: dict[str, Any], raw_key: str) -> None:
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        for repo in identity["repositories"]:
+            row = conn.execute("SELECT team_id FROM tenant_repositories WHERE repository=?", (repo,)).fetchone()
+            if row and row["team_id"] != identity["team_id"]:
+                raise TenantAuthError(f"Repository {repo} is already assigned to another team")
+            conn.execute("INSERT OR IGNORE INTO tenant_repositories(repository,team_id) VALUES(?,?)",
+                         (repo, identity["team_id"]))
+        conn.execute(
+            """INSERT INTO tenant_api_keys
+            (key_id,key_hash,key_prefix,user_id,team_id,repositories_json,scopes_json)
+            VALUES(?,?,?,?,?,?,?)""",
+            (identity["key_id"], _digest(raw_key), raw_key[:12], identity["user_id"],
+             identity["team_id"], json.dumps(identity["repositories"]), json.dumps(identity["scopes"])),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def create_tenant_key(*, user_id: str, team_id: str, repositories: list[str],
                       scopes: list[str] | None = None) -> dict[str, Any]:
     user = user_id.strip()
@@ -90,29 +234,23 @@ def create_tenant_key(*, user_id: str, team_id: str, repositories: list[str],
         raise TenantAuthError("Unsupported or empty tenant scope")
     pepper = _pepper()
     del pepper  # validate configuration before creating any credential
-    raw_key = "kor_" + secrets.token_urlsafe(32)
     key_id = str(uuid.uuid4())
-    conn = _connect()
+    raw_key = (
+        _stateless_key(key_id=key_id, user_id=user, team_id=team, repositories=repos, scopes=allowed_scopes)
+        if _stateless_enabled() else "kor_" + secrets.token_urlsafe(32)
+    )
+    identity = {
+        "key_id": key_id,
+        "user_id": user,
+        "team_id": team,
+        "repositories": repos,
+        "scopes": allowed_scopes,
+    }
     try:
-        conn.execute("BEGIN IMMEDIATE")
-        for repo in repos:
-            row = conn.execute("SELECT team_id FROM tenant_repositories WHERE repository=?", (repo,)).fetchone()
-            if row and row["team_id"] != team:
-                raise TenantAuthError(f"Repository {repo} is already assigned to another team")
-            conn.execute("INSERT OR IGNORE INTO tenant_repositories(repository,team_id) VALUES(?,?)", (repo, team))
-        conn.execute(
-            """INSERT INTO tenant_api_keys
-            (key_id,key_hash,key_prefix,user_id,team_id,repositories_json,scopes_json)
-            VALUES(?,?,?,?,?,?,?)""",
-            (key_id, _digest(raw_key), raw_key[:12], user, team,
-             json.dumps(repos), json.dumps(allowed_scopes)),
-        )
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+        _store_key(identity, raw_key)
+    except (sqlite3.Error, OSError):
+        if not _stateless_enabled():
+            raise
     return {
         "key_id": key_id,
         "api_key": raw_key,
@@ -126,8 +264,20 @@ def create_tenant_key(*, user_id: str, team_id: str, repositories: list[str],
 
 
 def authenticate_tenant_key(raw_key: str | None) -> dict[str, Any] | None:
-    if not isinstance(raw_key, str) or not raw_key.startswith("kor_") or len(raw_key) > 256:
+    if not isinstance(raw_key, str) or not raw_key.startswith("kor_") or len(raw_key) > 4096:
         return None
+    if _stateless_enabled():
+        identity = _decode_stateless_key(raw_key)
+        if not identity:
+            return None
+        try:
+            if not _rehydrate_stateless_identity(identity, raw_key):
+                return None
+        except (sqlite3.Error, OSError):
+            # Chat inference can still authenticate without a writable disk.
+            # SQLite-backed jobs and usage accounting remain best-effort.
+            pass
+        return identity
     digest = _digest(raw_key)
     conn = _connect()
     try:

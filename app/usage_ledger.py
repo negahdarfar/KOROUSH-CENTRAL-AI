@@ -1,8 +1,7 @@
 """SQLite-backed, repository-scoped inference usage ledger.
 
-For durable Railway storage, mount a Railway Volume at /data and keep
-USAGE_DB_PATH=/data/koroush_usage.sqlite3. Without a mounted volume, the
-ledger is best-effort and may be lost when the container is replaced.
+The default path is ephemeral /tmp for a no-cost Railway deployment. Mount a
+Railway Volume and set USAGE_DB_PATH when durable usage history is required.
 """
 from __future__ import annotations
 
@@ -15,7 +14,7 @@ from typing import Any
 
 
 def _db_path() -> Path:
-    return Path(os.getenv("USAGE_DB_PATH", "/data/koroush_usage.sqlite3"))
+    return Path(os.getenv("USAGE_DB_PATH", "/tmp/koroush_usage.sqlite3"))
 
 
 def _connect() -> sqlite3.Connection:

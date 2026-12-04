@@ -120,7 +120,7 @@ Optional Railway variable `KOROUSH_WORKFLOW_POLICIES` accepts JSON. Resolution o
 
 Supported task classes: `general`, `coding`, `vision`, `fast`, `reasoning`, and `research`. Invalid JSON fails closed to safe defaults. Do not enable paid models until an intentional budget and provider-side spending controls are configured.
 
-**Current scope:** AvalAI catalog-priced free-model routing, FreeModel account-catalog routing, the OpenAI-compatible tenant chat API, SQLite usage ledger, and per-repository preflight quotas are implemented in this draft branch. They are not active in production until the PR is reviewed, merged, and the Railway volume is configured. OpenRouter, FreeLLMAPI, and Gemini remain future work.
+**Current scope:** AvalAI catalog-priced free-model routing, FreeModel account-catalog routing, the OpenAI-compatible tenant chat API, SQLite usage ledger, and per-repository preflight quotas are implemented. OpenRouter, FreeLLMAPI, and Gemini remain future work.
 
 
 ### Per-repository preflight quotas and alerts
@@ -148,10 +148,10 @@ Threshold alerts are deduplicated at 70%, 85%, and 100%. Admin-only `GET /api/us
 
 ## Production activation checklist
 
-1. Review and merge only after CI and CodeQL complete successfully.
-2. Attach a persistent Railway Volume mounted at `/data`.
-3. Set `USAGE_DB_PATH=/data/koroush_usage.sqlite3`.
-4. Verify the mounted path is writable and usage survives a Railway restart.
+1. Keep `TENANT_AUTH_PEPPER` as a high-entropy secret of at least 32 characters.
+2. For a no-cost Railway deployment without a Volume, set `TENANT_AUTH_STATELESS=true` and `USAGE_DB_PATH=/tmp/koroush_usage.sqlite3`.
+3. Stateless tenant keys are HMAC-signed and remain valid after container replacement. Their metadata and revocation records are only cached in ephemeral SQLite; use `ALLOWED_REPOS` to block a whole repository or rotate `TENANT_AUTH_PEPPER` to invalidate every tenant key.
+4. Usage history, quota reservations, alerts, and queued jobs are best-effort on `/tmp` and reset when Railway replaces the container. A persistent volume improves retention but is optional and may incur storage charges.
 5. Confirm the active model catalog contains at least one chat model with explicit zero input and output pricing.
 6. Verify `/api/usage` and `/api/usage/alerts` with the admin key; never expose the admin key in client-side source or logs.
 7. Verify `/api/version` reports the expected production commit before declaring activation complete.
@@ -173,11 +173,11 @@ The provider adapter registry from PR19 is integrated behind the PR20 zero-dolla
 
 ## Team-scoped API keys
 
-The draft adds a separate tenant API-key layer for inference access. An administrator creates a key through `POST /api/admin/tenant-keys` using `X-Admin-Key`, with `user_id`, `team_id`, an explicit repository list, and the `inference:chat` scope. The raw key is returned once; only an HMAC-SHA256 digest is stored in SQLite. Set `TENANT_AUTH_PEPPER` to a high-entropy secret of at least 32 characters before creating or using tenant keys. Losing or rotating this pepper invalidates existing keys; plan a controlled key re-issuance process.
+The tenant API-key layer supports stateful and no-cost stateless modes. In stateless mode (`TENANT_AUTH_STATELESS=true`), an administrator creates a signed key through `POST /api/admin/tenant-keys` using `X-Admin-Key`. The signed claims bind the user, team, exact repositories, and scopes; `TENANT_AUTH_PEPPER` must be a high-entropy secret of at least 32 characters. The token can be revalidated after an ephemeral-disk reset without saving raw credentials or requiring a paid volume. The key is returned once and must be copied directly to the target repository's secret store.
 
-Tenant inference uses `X-Tenant-Key` on `POST /api/avalai/execute/chat_completions`. The repository in the request must belong to that key and is still checked against the operator-controlled `ALLOWED_REPOS` allowlist and internal quota ledger. A repository can be assigned to only one team. Administrators can list key metadata at `GET /api/admin/tenant-keys` and revoke a key at `POST /api/admin/tenant-keys/{key_id}/revoke`. Raw secrets are never returned by list/revoke endpoints. The existing admin key remains required for management and all other admin endpoints.
+Tenant inference uses `X-Tenant-Key` on the tenant inference endpoints. The repository in the request must belong to that key and is still checked against the operator-controlled `ALLOWED_REPOS` allowlist and internal quota ledger. Administrators can list cached key metadata at `GET /api/admin/tenant-keys` and revoke a cached key at `POST /api/admin/tenant-keys/{key_id}/revoke`. In no-volume stateless mode, cached key metadata and revocation records disappear when the container is replaced; remove a repository from `ALLOWED_REPOS` to block it or rotate `TENANT_AUTH_PEPPER` to invalidate every key. Raw secrets are never returned by list/revoke endpoints. The existing admin key remains required for management and all other admin endpoints.
 
-This is API-key authentication and repository-level tenant isolation, not a full interactive user identity provider: there is no password login, SSO/OIDC, MFA, invitation workflow, or fine-grained role editor in this phase. Protect `ADMIN_API_KEY` and `TENANT_AUTH_PEPPER` as production secrets. Configure the Railway Volume at `/data` before relying on key persistence.
+This is API-key authentication and repository-level tenant isolation, not a full interactive user identity provider: there is no password login, SSO/OIDC, MFA, invitation workflow, or fine-grained role editor in this phase. Protect `ADMIN_API_KEY` and `TENANT_AUTH_PEPPER` as production secrets. A persistent Railway Volume is optional; without one, only durable key validation is provided by stateless mode, while usage history and queued work may reset on container replacement.
 
 ## Automatic Telegram and email quota alerts
 
