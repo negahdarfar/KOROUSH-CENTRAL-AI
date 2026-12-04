@@ -29,7 +29,7 @@ class QuotaExceeded(RuntimeError):
 
 
 def _db_path() -> Path:
-    return Path(os.getenv("USAGE_DB_PATH", "/data/koroush_usage.sqlite3"))
+    return Path(os.getenv("USAGE_DB_PATH", "/tmp/koroush_usage.sqlite3"))
 
 
 def _connect() -> sqlite3.Connection:
