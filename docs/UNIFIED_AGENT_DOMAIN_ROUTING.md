@@ -66,6 +66,8 @@ The endpoint does not claim that a research label is a verified probability or a
 
 When FreeModel is the active provider, tenant repositories can use the OpenAI-compatible central endpoint at `/api/llm/v1`. Call `GET /models` (with `X-Repository` and the repository tenant key as Bearer authorization) to retrieve every model in the authenticated FreeModel catalog. Send `POST /chat/completions` with the chosen catalog model and messages. The central service enforces tenant identity, repository quotas and usage accounting. Free-plan accounts can run only the six free models; other catalog models require prepaid plan tokens and are rejected by FreeModel otherwise. The durable research workflows continue to use the centrally configured default model.
 
+For a no-cost Railway setup without a persistent volume, set `TENANT_AUTH_STATELESS=true`, keep a high-entropy `TENANT_AUTH_PEPPER`, and set `USAGE_DB_PATH=/tmp/koroush_usage.sqlite3`. Signed tenant keys remain valid when the container is replaced, but SQLite-backed usage history, cached key metadata, individual revocations, and queued jobs are temporary. Removing a repository from `ALLOWED_REPOS` blocks its access; rotating the pepper invalidates every tenant key.
+
 ## 4. Model selection and observed performance
 
 The router continues to apply the USD 0.00 policy before performance ranking: paid and unknown-price models are excluded from the strict free path. Within the eligible cost class, the score combines:
@@ -83,7 +85,7 @@ The admin-only `GET /api/models/performance` endpoint exposes aggregated runtime
 ## 5. Activation requirements
 
 1. Configure the durable worker and encrypted payload storage using the existing production checklist.
-2. Create a tenant key for each downstream repository with `jobs:enqueue`, `jobs:read`, and `inference:chat`.
+2. Create a tenant key for each downstream repository with only the scopes that repository needs. The API accepts all nine supported tenant scopes.
 3. Add the central API URL and tenant key to the downstream repository's secret store (never commit keys).
 4. Install/use the Python or Node SDK method and send evidence records with unique source IDs and timestamps.
 5. Confirm the returned job reaches `succeeded` and inspect its result via the tenant-scoped status endpoint.
@@ -151,7 +153,7 @@ Content-Type: application/json
 }
 ```
 
-The API returns the raw tenant key once. Copy it directly into the target repository's GitHub Actions secret named `KOROUSH_CENTRAL_TENANT_KEY`; do not paste it into chat, commit it, or add it to logs. The central base URL goes into `KOROUSH_CENTRAL_BASE_URL`. Revoke and reissue a key if it is exposed.
+The API returns the raw tenant key once. Copy it directly into the target repository's GitHub Actions secret named `KOROUSH_CENTRAL_TENANT_KEY`; do not paste it into chat, commit it, or add it to logs. The central base URL goes into `KOROUSH_CENTRAL_BASE_URL`. In stateless mode, rotate `TENANT_AUTH_PEPPER` to invalidate all keys if a key is exposed.
 
 
 ## 7. Dynamic market-data source registry (metadata contract)
