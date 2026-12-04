@@ -8,6 +8,7 @@ import re
 import httpx
 from .config import settings
 from .avalai import list_avalai_models
+from .freemodel import DEFAULT_FREE_PLAN_MODEL, FREE_PLAN_MODEL_IDS, list_freemodel_models
 from .model_router import rank_avalai_models, select_avalai_model
 from .workflow_registry import resolve_workflow_policy
 from .usage_ledger import record_usage, normalize_usage
@@ -38,8 +39,16 @@ def _record_chat_usage(repository: str, provider: str, model: str, data: dict, r
 
 
 async def _resolve_model(llm: dict, requested_model: str | None, *, task: str = "general", repository: str | None = None) -> str:
+    if llm["provider"] == "freemodel":
+        repository = require_approved_repository(repository, settings.repo_allowlist)
+        catalog = await list_freemodel_models(llm["base_url"], llm["api_key"])
+        eligible_ids = FREE_PLAN_MODEL_IDS.intersection(catalog)
+        selected = requested_model or llm.get("model") or DEFAULT_FREE_PLAN_MODEL
+        if selected not in eligible_ids:
+            raise ValueError("Requested/configured model is not available on the FreeModel free-plan allowlist")
+        return selected
     if llm["provider"] != "avalai":
-        raise RuntimeError("Inference blocked by the global USD 0.00 budget: only catalog-confirmed free AvalAI models are permitted")
+        raise RuntimeError("Inference blocked by the global USD 0.00 budget: configure AvalAI or FreeModel free-plan access")
 
     repository = require_approved_repository(repository, settings.repo_allowlist)
     catalog = await list_avalai_models()
@@ -79,7 +88,52 @@ async def _chat_completion_with_free_failover(
     requested_model: str | None = None,
     timeout: float = 90,
 ) -> tuple[dict, httpx.Response, str]:
-    """Dispatch across configured providers only when exact zero-price evidence exists."""
+    """Dispatch only to provider/model pairs with trusted free-plan evidence."""
+    if llm.get("provider") == "freemodel":
+        if not llm.get("api_key") or not llm.get("base_url"):
+            raise RuntimeError("Inference blocked: configure FREEMODEL_API_KEY in the service environment")
+
+        repository = require_approved_repository(repository, settings.repo_allowlist)
+        catalog = await list_freemodel_models(llm["base_url"], llm["api_key"])
+        eligible_ids = FREE_PLAN_MODEL_IDS.intersection(catalog)
+        selected = requested_model or llm.get("model") or DEFAULT_FREE_PLAN_MODEL
+        if selected not in eligible_ids:
+            raise ValueError("Requested/configured model is unavailable or not on the FreeModel free-plan allowlist")
+
+        # FreeModel's published free-plan model list is the exact allowlist.
+        # Catalog presence alone never enables paid or unlisted model IDs.
+        candidates = verified_candidates(
+            [{
+                "provider": "freemodel",
+                "base_url": llm["base_url"],
+                "api_key": llm["api_key"],
+                "model": selected,
+            }],
+            {"freemodel": set(eligible_ids)},
+            requested_model=requested_model,
+        )
+        if not candidates:
+            raise RuntimeError("Inference blocked: no FreeModel model has trusted free-plan evidence")
+
+        reservation_id = reserve_inference(repository, payload)
+        try:
+            data, response, provider_name, model_id = await dispatch_chat_completion(
+                candidates, payload, timeout=timeout
+            )
+            prompt_tokens, completion_tokens, total_tokens = normalize_usage(data.get("usage"))
+            _record_chat_usage(repository, provider_name, model_id, data, response, "chat_completions")
+            try:
+                complete_reservation(reservation_id, total_tokens or prompt_tokens + completion_tokens)
+            except Exception:
+                logger.exception("Quota reservation finalization failed; reservation will expire conservatively")
+            reservation_id = None
+            return data, response, model_id
+        finally:
+            if reservation_id:
+                cancel_reservation(reservation_id)
+
+    if llm.get("provider") != "avalai":
+        raise RuntimeError("Inference blocked by the global USD 0.00 budget: configure AvalAI or FreeModel free-plan access")
     if not llm.get("api_key") or not llm.get("base_url"):
         raise RuntimeError("Inference blocked: a configured catalog-authenticated AvalAI connection is required for pricing evidence")
 
@@ -110,15 +164,12 @@ async def _chat_completion_with_free_failover(
         if item.strip()
     ]
     active = {
-        "provider": str(llm.get("provider") or "avalai").lower(),
+        "provider": "avalai",
         "base_url": llm["base_url"],
         "api_key": llm["api_key"],
         "model": selected or eligible[0]["id"],
     }
     configured = configured_chat_providers(active, provider_order)
-    # AvalAI models are ranked from its authenticated catalog. Other providers
-    # remain configured but are ineligible until their own exact model IDs are
-    # backed by trusted, independently verified zero-price evidence.
     raw_candidates = []
     for provider in configured:
         if provider["provider"] == "avalai":
@@ -149,7 +200,6 @@ async def _chat_completion_with_free_failover(
     finally:
         if reservation_id:
             cancel_reservation(reservation_id)
-
 
 
 def editable_snapshot_paths(snapshot: dict) -> set[str]:
