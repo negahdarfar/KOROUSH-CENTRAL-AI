@@ -40,7 +40,7 @@ reply = client.chat.completions.create(
 print(reply.choices[0].message.content)
 ```
 
-The FreeModel key stays only in Railway Variables; never copy it to a downstream repository or commit it to GitHub.
+The FreeModel key must have the `inference` and `models:read` scopes (new keys include both by default) and stays only in Railway Variables; never copy it to a downstream repository or commit it to GitHub. Add each intended downstream `owner/repository` to Railway's `ALLOWED_REPOS`, then issue a separate tenant key scoped to that exact repository.
 
 To return to the existing provider, set `LLM_PROVIDER=legacy`; the existing `LLM_BASE_URL`, `LLM_API_KEY`, and `LLM_MODEL` values remain available.
 
