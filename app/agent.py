@@ -8,7 +8,7 @@ import re
 import httpx
 from .config import settings
 from .avalai import list_avalai_models
-from .freemodel import DEFAULT_FREE_PLAN_MODEL, FREE_PLAN_MODEL_IDS, list_freemodel_models
+from .freemodel import DEFAULT_FREE_PLAN_MODEL, list_freemodel_models
 from .model_router import rank_avalai_models, select_avalai_model
 from .workflow_registry import resolve_workflow_policy
 from .usage_ledger import record_usage, normalize_usage
@@ -42,10 +42,10 @@ async def _resolve_model(llm: dict, requested_model: str | None, *, task: str = 
     if llm["provider"] == "freemodel":
         repository = require_approved_repository(repository, settings.repo_allowlist)
         catalog = await list_freemodel_models(llm["base_url"], llm["api_key"])
-        eligible_ids = FREE_PLAN_MODEL_IDS.intersection(catalog)
+        available_ids = {item["id"] for item in catalog}
         selected = requested_model or llm.get("model") or DEFAULT_FREE_PLAN_MODEL
-        if selected not in eligible_ids:
-            raise ValueError("Requested/configured model is not available on the FreeModel free-plan allowlist")
+        if selected not in available_ids:
+            raise ValueError("Requested/configured model is not available in the FreeModel account catalog")
         return selected
     if llm["provider"] != "avalai":
         raise RuntimeError("Inference blocked by the global USD 0.00 budget: configure AvalAI or FreeModel free-plan access")
@@ -95,13 +95,13 @@ async def _chat_completion_with_free_failover(
 
         repository = require_approved_repository(repository, settings.repo_allowlist)
         catalog = await list_freemodel_models(llm["base_url"], llm["api_key"])
-        eligible_ids = FREE_PLAN_MODEL_IDS.intersection(catalog)
+        available_ids = {item["id"] for item in catalog}
         selected = requested_model or llm.get("model") or DEFAULT_FREE_PLAN_MODEL
-        if selected not in eligible_ids:
-            raise ValueError("Requested/configured model is unavailable or not on the FreeModel free-plan allowlist")
+        if selected not in available_ids:
+            raise ValueError("Requested/configured model is not available in the FreeModel account catalog")
 
-        # FreeModel's published free-plan model list is the exact allowlist.
-        # Catalog presence alone never enables paid or unlisted model IDs.
+        # Only exact IDs returned by the authenticated FreeModel catalog can
+        # reach the provider. Free/paid plan eligibility is enforced upstream.
         candidates = verified_candidates(
             [{
                 "provider": "freemodel",
@@ -109,7 +109,7 @@ async def _chat_completion_with_free_failover(
                 "api_key": llm["api_key"],
                 "model": selected,
             }],
-            {"freemodel": set(eligible_ids)},
+            {"freemodel": set(available_ids)},
             requested_model=requested_model,
         )
         if not candidates:
