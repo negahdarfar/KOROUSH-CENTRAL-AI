@@ -68,7 +68,7 @@ The first iteration provides discovery and a Python integration client. It does 
 
 ## Provider consolidation status
 
-The manifest exposes the current provider integration state. AvalAI is the only provider adapter represented as partially available in this hub branch. OpenRouter, FreeLLMAPI, and Gemini remain planned integrations until their adapters are reviewed, tested against real account metadata, and wired through the common routing and usage policy. A provider name, model label, or `free` suffix is never sufficient evidence of zero price. The global zero-cost policy must reject unknown or paid pricing unless a separately approved budget policy is introduced.
+The manifest exposes the current provider integration state. AvalAI remains subject to authenticated zero-price metadata. FreeModel is available as an explicitly selected central provider: it reads the authenticated account model catalog, and the provider enforces whether free or prepaid plan tokens cover a request. The free plan covers six models; other models require a paid prepaid plan. OpenRouter, FreeLLMAPI, and Gemini remain planned integrations.
 
 
 ## Node.js SDK
@@ -138,6 +138,12 @@ SDK convenience methods are available for fixed agent execution. In Python, call
 
 
 The three text agents are intentionally labeled `limited`, not production-ready: their handler code and tests are present, but execution still depends on the opt-in durable worker, encrypted payload key, tenant-auth configuration, and a currently eligible provider/model. Do not mark them fully available until the central runtime passes readiness and an end-to-end tenant job is verified in the deployed environment.
+
+## OpenAI-compatible tenant model API
+
+When the central runtime is configured with `LLM_PROVIDER=freemodel`, an approved repository can list the account's available models at `GET /api/llm/v1/models` and send a chat completion to `POST /api/llm/v1/chat/completions`. Use the repository's tenant key as a Bearer token and send its exact identity in `X-Repository`. The tenant key needs the central `inference:chat` scope. The service checks that the selected model ID appears in FreeModel's live account catalog, then sends the request through the central repository quota and usage ledger.
+
+The endpoint follows the OpenAI chat-completions shape and works with OpenAI-compatible SDKs. FreeModel API credentials never leave the central runtime. All catalog models are selectable, but a free account can run only the six free-plan models; paid models require prepaid plan tokens and are rejected by FreeModel otherwise. The central service never purchases or renews plans.
 
 ## Versioned agent I/O contracts
 

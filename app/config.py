@@ -10,6 +10,9 @@ class Settings(BaseSettings):
     avalai_base_url: str = "https://api.avalai.ir/v1"
     avalai_api_key: str = ""
     avalai_model: str = ""
+    freemodel_base_url: str = "https://freemodel.in/v1"
+    freemodel_api_key: str = ""
+    freemodel_model: str = "claude-haiku-5.5"
     allowed_repos: str = ""
     port: int = 8000
     admin_api_key: str = ""
@@ -24,6 +27,13 @@ class Settings(BaseSettings):
     def active_llm(self) -> dict:
         """Resolve the selected provider without exposing credentials."""
         provider = self.llm_provider.strip().lower()
+        if provider == "freemodel":
+            return {
+                "provider": "freemodel",
+                "base_url": self.freemodel_base_url.rstrip("/"),
+                "api_key": self.freemodel_api_key,
+                "model": self.freemodel_model,
+            }
         if provider == "avalai":
             return {
                 "provider": "avalai",

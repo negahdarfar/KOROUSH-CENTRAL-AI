@@ -62,6 +62,10 @@ These workflows are research/drafting only:
 
 The endpoint does not claim that a research label is a verified probability or a guaranteed recommendation.
 
+## Direct model calls from tenant repositories
+
+When FreeModel is the active provider, tenant repositories can use the OpenAI-compatible central endpoint at `/api/llm/v1`. Call `GET /models` (with `X-Repository` and the repository tenant key as Bearer authorization) to retrieve every model in the authenticated FreeModel catalog. Send `POST /chat/completions` with the chosen catalog model and messages. The central service enforces tenant identity, repository quotas and usage accounting. Free-plan accounts can run only the six free models; other catalog models require prepaid plan tokens and are rejected by FreeModel otherwise. The durable research workflows continue to use the centrally configured default model.
+
 ## 4. Model selection and observed performance
 
 The router continues to apply the USD 0.00 policy before performance ranking: paid and unknown-price models are excluded from the strict free path. Within the eligible cost class, the score combines:

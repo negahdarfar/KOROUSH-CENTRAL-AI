@@ -13,6 +13,35 @@ The existing `LLM_*` configuration remains the default and is preserved. To sele
 
 The service discovers the authenticated `/v1/models` catalog. In the zero-dollar mode, only chat-capable models whose authenticated pricing metadata explicitly reports zero input and output cost are eligible. Missing or ambiguous pricing is blocked. The admin panel can inspect metadata without running inference. Keep the API key in Railway Variables; never commit it to GitHub or paste it into chat.
 
+To use the FreeModel free-plan allowance, set these Railway service variables:
+
+- `LLM_PROVIDER=freemodel`
+- `FREEMODEL_BASE_URL=https://freemodel.in/v1`
+- `FREEMODEL_API_KEY=<your FreeModel API key>`
+- `FREEMODEL_MODEL=claude-haiku-5.5` (optional; this is the default)
+
+The central service reads the live `/models` catalog and accepts any exact model ID returned for the FreeModel key. The catalog is available to approved tenant repositories at `GET /api/llm/v1/models`; chat completions use the OpenAI-compatible `POST /api/llm/v1/chat/completions`. Free tokens cover six models; the other listed models require a paid prepaid plan. On a free account, FreeModel rejects paid-model calls. The service never buys or renews a plan. The shared monthly token allowance and FreeModel rate limits apply across all repositories, alongside the central per-repository quotas.
+
+Downstream repositories use their own tenant key with `inference:chat` and an `X-Repository` header. They can call any model returned by the catalog. For example, with the Python OpenAI SDK:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="https://YOUR-CENTRAL-SERVICE/api/llm/v1",
+    api_key="YOUR_REPOSITORY_TENANT_KEY",
+    default_headers={"X-Repository": "owner/repository"},
+)
+models = client.models.list()
+reply = client.chat.completions.create(
+    model="gpt-6-luna",
+    messages=[{"role": "user", "content": "Hello"}],
+)
+print(reply.choices[0].message.content)
+```
+
+The FreeModel key must have the `inference` and `models:read` scopes (new keys include both by default) and stays only in Railway Variables; never copy it to a downstream repository or commit it to GitHub. Add each intended downstream `owner/repository` to Railway's `ALLOWED_REPOS`, then issue a separate tenant key scoped to that exact repository.
+
 To return to the existing provider, set `LLM_PROVIDER=legacy`; the existing `LLM_BASE_URL`, `LLM_API_KEY`, and `LLM_MODEL` values remain available.
 
 After changing Railway variables, redeploy/restart the service and use `/panel` to run diagnostics. Under the zero-dollar policy, diagnostics are metadata-only and do not send an inference request.
@@ -47,7 +76,7 @@ Official references: https://docs.avalai.org/en/api-reference/introduction, /ima
 
 ## Zero-dollar guard and usage ledger
 
-The global inference policy is USD 0.00: only models whose authenticated catalog metadata explicitly reports zero pricing are eligible. Unknown-price and paid models are blocked. Metadata-only diagnostics do not send inference requests.
+AvalAI inference remains restricted to models whose authenticated catalog metadata explicitly reports zero input and output pricing. The FreeModel provider uses its authenticated account catalog for model availability; free-plan tokens cover only the six free models, and any paid-model use requires the user's prepaid FreeModel plan tokens. Metadata-only diagnostics do not send inference requests.
 
 Successful inference calls made through the agent and the JSON capability gateway are recorded in a SQLite usage ledger, grouped by repository and day/month. Token counts come from provider usage metadata; missing usage values remain zero and are never guessed. Calls without an explicit repository identity are rejected before inference; the ledger does not accept unassigned usage. The admin-only `GET /api/usage` endpoint returns aggregate totals and does not expose prompts or responses.
 
@@ -91,7 +120,7 @@ Optional Railway variable `KOROUSH_WORKFLOW_POLICIES` accepts JSON. Resolution o
 
 Supported task classes: `general`, `coding`, `vision`, `fast`, `reasoning`, and `research`. Invalid JSON fails closed to safe defaults. Do not enable paid models until an intentional budget and provider-side spending controls are configured.
 
-**Current scope:** the global zero-dollar guard, AvalAI free-model failover, SQLite usage ledger, and per-repository preflight quotas are implemented in this draft branch. They are not active in production until the PR is reviewed, merged, and the Railway volume is configured. Multi-provider routing beyond catalog-verified AvalAI models, authenticated tenant identity, and durable background jobs remain future work.
+**Current scope:** AvalAI catalog-priced free-model routing, FreeModel account-catalog routing, the OpenAI-compatible tenant chat API, SQLite usage ledger, and per-repository preflight quotas are implemented in this draft branch. They are not active in production until the PR is reviewed, merged, and the Railway volume is configured. OpenRouter, FreeLLMAPI, and Gemini remain future work.
 
 
 ### Per-repository preflight quotas and alerts
