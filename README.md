@@ -13,6 +13,15 @@ The existing `LLM_*` configuration remains the default and is preserved. To sele
 
 The service discovers the authenticated `/v1/models` catalog. In the zero-dollar mode, only chat-capable models whose authenticated pricing metadata explicitly reports zero input and output cost are eligible. Missing or ambiguous pricing is blocked. The admin panel can inspect metadata without running inference. Keep the API key in Railway Variables; never commit it to GitHub or paste it into chat.
 
+To use the FreeModel free-plan allowance, set these Railway service variables:
+
+- `LLM_PROVIDER=freemodel`
+- `FREEMODEL_BASE_URL=https://freemodel.in/v1`
+- `FREEMODEL_API_KEY=<your FreeModel API key>`
+- `FREEMODEL_MODEL=claude-haiku-5.5` (optional; this is the default)
+
+The central service checks the live `/models` catalog and restricts inference to the six model IDs listed in FreeModel's published free plan. It does not accept an arbitrary model or infer free access from catalog presence alone. The monthly FreeModel token allowance is shared across every repository using this central service; the internal per-repository quotas still apply. Keep the key only in Railway Variables. Do not commit it or put it in a client-side app.
+
 To return to the existing provider, set `LLM_PROVIDER=legacy`; the existing `LLM_BASE_URL`, `LLM_API_KEY`, and `LLM_MODEL` values remain available.
 
 After changing Railway variables, redeploy/restart the service and use `/panel` to run diagnostics. Under the zero-dollar policy, diagnostics are metadata-only and do not send an inference request.
