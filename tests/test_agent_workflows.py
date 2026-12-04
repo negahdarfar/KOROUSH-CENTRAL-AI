@@ -24,6 +24,14 @@ def test_workflow_validation_rejects_unknown_domains_and_extra_fields():
         validate_domain_workflow_input({"domain": "unknown", "evidence": _evidence()})
     with pytest.raises(AgentWorkflowInputError):
         validate_domain_workflow_input({"domain": "forex", "evidence": _evidence(), "steps": []})
+    with pytest.raises(AgentWorkflowInputError, match="agent_id"):
+        validate_domain_workflow_input({
+            "domain": "forex", "evidence": _evidence(), "agent_id": "untrusted.agent",
+        })
+    with pytest.raises(AgentWorkflowInputError, match="schema_version"):
+        validate_domain_workflow_input({
+            "domain": "forex", "evidence": _evidence(), "schema_version": 2,
+        })
 
 
 def test_domain_workflow_runs_fixed_research_classification_and_synthesis_steps():
