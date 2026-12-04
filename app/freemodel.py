@@ -1,9 +1,11 @@
-"""FreeModel catalog access and free-plan model allowlist.
+"""FreeModel catalog access and free-plan model metadata.
 
-The allowlist mirrors the models listed in FreeModel's published free-plan
-documentation. Catalog presence alone is not treated as proof of free access.
+The live catalog controls which IDs this account may request. FreeModel itself
+enforces whether the account has free or prepaid plan tokens for each model.
 """
 from __future__ import annotations
+
+import time
 
 import httpx
 
@@ -16,17 +18,28 @@ FREE_PLAN_MODEL_IDS = frozenset({
     "deepseek-v4.1-flash-1017",
 })
 DEFAULT_FREE_PLAN_MODEL = "claude-haiku-5.5"
+_CATALOG_TTL_SECONDS = 60
+_catalog_cache: dict = {"base_url": "", "expires_at": 0.0, "models": []}
 
 
-async def list_freemodel_models(base_url: str, api_key: str) -> set[str]:
-    """Return IDs visible to this FreeModel key without exposing provider data."""
+async def list_freemodel_models(base_url: str, api_key: str, *, refresh: bool = False) -> list[dict]:
+    """Return a normalized account catalog; never return credentials or raw payloads."""
     if not base_url or not api_key:
         raise RuntimeError("FreeModel is not configured")
+
+    normalized_url = base_url.rstrip("/")
+    now = time.monotonic()
+    if (
+        not refresh
+        and _catalog_cache["base_url"] == normalized_url
+        and now < _catalog_cache["expires_at"]
+    ):
+        return [dict(item) for item in _catalog_cache["models"]]
 
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(12.0, connect=5.0)) as client:
             response = await client.get(
-                f"{base_url.rstrip('/')}/models",
+                f"{normalized_url}/models",
                 headers={"Authorization": f"Bearer {api_key}"},
             )
             response.raise_for_status()
@@ -38,10 +51,45 @@ async def list_freemodel_models(base_url: str, api_key: str) -> set[str]:
     if not isinstance(raw_models, list):
         raise RuntimeError("FreeModel returned an invalid model catalog")
 
-    return {
-        item["id"].strip()
-        for item in raw_models
-        if isinstance(item, dict)
-        and isinstance(item.get("id"), str)
-        and item["id"].strip()
-    }
+    models = []
+    seen = set()
+    for item in raw_models:
+        if not isinstance(item, dict):
+            continue
+        model_id = item.get("id")
+        if not isinstance(model_id, str) or not model_id.strip() or model_id in seen:
+            continue
+        seen.add(model_id)
+        normalized = {"id": model_id, "name": str(item.get("name") or model_id)[:200]}
+        model_type = item.get("type")
+        if isinstance(model_type, str):
+            normalized["type"] = model_type[:40]
+        for field in ("context_window", "max_input_tokens", "max_output_tokens"):
+            value = item.get(field)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                normalized[field] = value
+        capabilities = item.get("capabilities")
+        if isinstance(capabilities, list):
+            normalized["capabilities"] = [
+                str(value)[:80] for value in capabilities[:40] if isinstance(value, (str, int, float))
+            ]
+        pricing = item.get("pricing")
+        if isinstance(pricing, dict):
+            safe_pricing = {}
+            for field in ("input_per_1k", "output_per_1k", "prompt", "completion"):
+                value = pricing.get(field)
+                if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+                    safe_pricing[field] = value
+            if safe_pricing:
+                normalized["pricing"] = safe_pricing
+        models.append(normalized)
+
+    if not models:
+        raise RuntimeError("FreeModel returned an empty model catalog")
+
+    _catalog_cache.update({
+        "base_url": normalized_url,
+        "expires_at": now + _CATALOG_TTL_SECONDS,
+        "models": models,
+    })
+    return [dict(item) for item in models]
