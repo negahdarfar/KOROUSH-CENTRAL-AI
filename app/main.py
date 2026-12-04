@@ -81,15 +81,18 @@ class FixProposalRequest(BaseModel):
 
 
 class TenantChatCompletionRequest(BaseModel):
-    repository: str = Field(min_length=3, max_length=200)
+    repository: str | None = Field(default=None, min_length=3, max_length=200)
     model: str = Field(min_length=1, max_length=200)
     messages: list[dict] = Field(min_length=1, max_length=64)
     temperature: float | None = Field(default=None, ge=0, le=2)
     top_p: float | None = Field(default=None, gt=0, le=1)
     max_tokens: int | None = Field(default=None, ge=1, le=64000)
+    max_completion_tokens: int | None = Field(default=None, ge=1, le=64000)
     tools: list[dict] | None = Field(default=None, max_length=32)
     tool_choice: str | dict | None = None
     response_format: dict | None = None
+    stream: bool = False
+
 
 
 class FixApplyRequest(BaseModel):
@@ -582,14 +585,35 @@ async def avalai_models(x_admin_key: str | None = Header(default=None)):
         raise HTTPException(status_code=502, detail="AvalAI model catalog request failed")
 
 
+def _tenant_token(x_tenant_key: str | None, authorization: str | None) -> str | None:
+    if x_tenant_key:
+        return x_tenant_key
+    if isinstance(authorization, str) and authorization.lower().startswith("bearer "):
+        return authorization[7:].strip()
+    return None
+
+
+def _resolve_request_repository(body_repository: str | None, header_repository: str | None) -> str:
+    if body_repository and header_repository and body_repository.strip().lower() != header_repository.strip().lower():
+        raise HTTPException(status_code=400, detail="Repository in the body and X-Repository header do not match")
+    repository = body_repository or header_repository
+    if not repository:
+        raise HTTPException(status_code=422, detail="Set X-Repository to the exact owner/repository identity")
+    return repository.strip().lower()
+
+
 @app.get("/api/llm/models")
+@app.get("/api/llm/v1/models")
 async def central_freemodel_models(
-    repository: str = Query(min_length=3, max_length=200),
+    repository: str | None = Query(default=None, min_length=3, max_length=200),
+    x_repository: str | None = Header(default=None),
     x_tenant_key: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
 ):
     """List every model visible to the central FreeModel key for an approved tenant."""
+    repository = _resolve_request_repository(repository, x_repository)
     try:
-        authorize_tenant_inference(x_tenant_key, repository)
+        authorize_tenant_inference(_tenant_token(x_tenant_key, authorization), repository)
     except TenantAuthError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
     except RuntimeError as exc:
@@ -601,11 +625,14 @@ async def central_freemodel_models(
     try:
         models = await list_freemodel_models(llm["base_url"], llm["api_key"])
         return {
+            "object": "list",
             "provider": "freemodel",
             "count": len(models),
-            "models": [
+            "data": [
                 {
                     **item,
+                    "object": "model",
+                    "owned_by": "freemodel",
                     "free_plan_eligible": item["id"] in FREE_PLAN_MODEL_IDS,
                     "paid_plan_required": item["id"] not in FREE_PLAN_MODEL_IDS,
                 }
@@ -617,14 +644,17 @@ async def central_freemodel_models(
 
 
 @app.post("/api/llm/chat/completions")
+@app.post("/api/llm/v1/chat/completions")
 async def central_chat_completion(
     request: TenantChatCompletionRequest,
+    x_repository: str | None = Header(default=None),
     x_tenant_key: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
 ):
-    """Run one OpenAI-compatible chat completion through the central FreeModel key."""
-    repository = request.repository.strip().lower()
+    """OpenAI-compatible tenant chat endpoint backed by the central FreeModel key."""
+    repository = _resolve_request_repository(request.repository, x_repository)
     try:
-        authorize_tenant_inference(x_tenant_key, repository)
+        authorize_tenant_inference(_tenant_token(x_tenant_key, authorization), repository)
     except TenantAuthError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
     except RuntimeError as exc:
@@ -633,8 +663,10 @@ async def central_chat_completion(
     llm = settings.active_llm
     if llm["provider"] != "freemodel":
         raise HTTPException(status_code=503, detail="FreeModel is not the active central provider")
+    if request.stream:
+        raise HTTPException(status_code=501, detail="Streaming is not enabled on the central tenant endpoint")
 
-    payload = request.model_dump(exclude={"repository"}, exclude_none=True)
+    payload = request.model_dump(exclude={"repository", "stream"}, exclude_none=True)
     if len(repr(payload).encode("utf-8")) > 100_000:
         raise HTTPException(status_code=413, detail="Chat request exceeds the 100 KB limit")
 
