@@ -7,9 +7,10 @@ from pydantic import BaseModel, Field
 from fastapi.responses import HTMLResponse
 from .config import settings
 from .github_client import GitHubClient
-from .agent import summarize_audit, generate_fix_proposal, generate_fix_implementation, editable_snapshot_paths, validate_fix_implementation, build_approval_digest
+from .agent import summarize_audit, generate_fix_proposal, generate_fix_implementation, editable_snapshot_paths, validate_fix_implementation, build_approval_digest, _chat_completion_with_free_failover
 from .github_writer import publish_changes
 from .avalai import list_avalai_models, list_avalai_model_catalog, inspect_avalai_models
+from .freemodel import DEFAULT_FREE_PLAN_MODEL, FREE_PLAN_MODEL_IDS, list_freemodel_models
 from .model_router import select_avalai_model
 from .model_intelligence import classify_model
 from .model_performance import get_model_metrics
@@ -77,6 +78,18 @@ class FixProposalRequest(BaseModel):
     task: str = Field(min_length=8, max_length=4000)
     model: str | None = Field(default=None, min_length=1, max_length=200)
 
+
+
+class TenantChatCompletionRequest(BaseModel):
+    repository: str = Field(min_length=3, max_length=200)
+    model: str = Field(min_length=1, max_length=200)
+    messages: list[dict] = Field(min_length=1, max_length=64)
+    temperature: float | None = Field(default=None, ge=0, le=2)
+    top_p: float | None = Field(default=None, gt=0, le=1)
+    max_tokens: int | None = Field(default=None, ge=1, le=64000)
+    tools: list[dict] | None = Field(default=None, max_length=32)
+    tool_choice: str | dict | None = None
+    response_format: dict | None = None
 
 
 class FixApplyRequest(BaseModel):
@@ -409,13 +422,12 @@ async def diagnostics(
 
     llm = settings.active_llm
     required = ("base_url", "api_key") if llm["provider"] == "avalai" else ("base_url", "api_key", "model")
-    if llm["provider"] != "avalai":
+    if llm["provider"] not in {"avalai", "freemodel"}:
         result["llm"] = {
-            "status": "blocked_zero_budget",
+            "status": "blocked_provider",
             "provider": llm["provider"],
             "inference_executed": False,
-            "budget_usd": 0,
-            "message": "Non-AvalAI inference is disabled because its zero-cost status cannot be verified from the authenticated catalog",
+            "message": "Configure AvalAI or FreeModel as the active provider",
         }
     elif not all(llm[key] for key in required):
         result["llm"] = {
@@ -430,6 +442,32 @@ async def diagnostics(
         catalog_ms = None
         chat_ms = None
         try:
+            if llm["provider"] == "freemodel":
+                catalog_started = clock.time()
+                catalog = await asyncio.wait_for(
+                    list_freemodel_models(llm["base_url"], llm["api_key"]),
+                    timeout=15,
+                )
+                catalog_ms = round((clock.time() - catalog_started) * 1000)
+                available_ids = {item["id"] for item in catalog}
+                selected_model = selected_model or DEFAULT_FREE_PLAN_MODEL
+                if selected_model not in available_ids:
+                    raise ValueError("Selected model is not present in the FreeModel account catalog")
+                result["llm"] = {
+                    "status": "ok_catalog_only",
+                    "provider": "freemodel",
+                    "model": selected_model,
+                    "model_selection": model_selection if model else "default_free_model",
+                    "phase": "catalog_only",
+                    "inference_executed": False,
+                    "catalog_models": len(catalog),
+                    "free_plan_models": sum(item["id"] in FREE_PLAN_MODEL_IDS for item in catalog),
+                    "paid_models_require_provider_plan": True,
+                    "timings_ms": {"catalog": catalog_ms, "chat_completion": None, "total": round((clock.time() - started) * 1000)},
+                }
+                result["elapsed_ms"] = round((clock.time() - started) * 1000)
+                return result
+
             if llm["provider"] == "avalai":
                 catalog_started = clock.time()
                 catalog = await asyncio.wait_for(list_avalai_model_catalog(), timeout=15)
@@ -542,6 +580,97 @@ async def avalai_models(x_admin_key: str | None = Header(default=None)):
         raise HTTPException(status_code=502, detail=f"AvalAI catalog request failed with HTTP {exc.response.status_code}")
     except Exception:
         raise HTTPException(status_code=502, detail="AvalAI model catalog request failed")
+
+
+@app.get("/api/llm/models")
+async def central_freemodel_models(
+    repository: str = Query(min_length=3, max_length=200),
+    x_tenant_key: str | None = Header(default=None),
+):
+    """List every model visible to the central FreeModel key for an approved tenant."""
+    try:
+        authorize_tenant_inference(x_tenant_key, repository)
+    except TenantAuthError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+    llm = settings.active_llm
+    if llm["provider"] != "freemodel":
+        raise HTTPException(status_code=503, detail="FreeModel is not the active central provider")
+    try:
+        models = await list_freemodel_models(llm["base_url"], llm["api_key"])
+        return {
+            "provider": "freemodel",
+            "count": len(models),
+            "models": [
+                {
+                    **item,
+                    "free_plan_eligible": item["id"] in FREE_PLAN_MODEL_IDS,
+                    "paid_plan_required": item["id"] not in FREE_PLAN_MODEL_IDS,
+                }
+                for item in models
+            ],
+        }
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
+@app.post("/api/llm/chat/completions")
+async def central_chat_completion(
+    request: TenantChatCompletionRequest,
+    x_tenant_key: str | None = Header(default=None),
+):
+    """Run one OpenAI-compatible chat completion through the central FreeModel key."""
+    repository = request.repository.strip().lower()
+    try:
+        authorize_tenant_inference(x_tenant_key, repository)
+    except TenantAuthError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+    llm = settings.active_llm
+    if llm["provider"] != "freemodel":
+        raise HTTPException(status_code=503, detail="FreeModel is not the active central provider")
+
+    payload = request.model_dump(exclude={"repository"}, exclude_none=True)
+    if len(repr(payload).encode("utf-8")) > 100_000:
+        raise HTTPException(status_code=413, detail="Chat request exceeds the 100 KB limit")
+
+    try:
+        data, _, _ = await _chat_completion_with_free_failover(
+            llm,
+            payload,
+            task="general",
+            repository=repository,
+            requested_model=request.model,
+            timeout=120,
+        )
+        return data
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        code = None
+        try:
+            error = exc.response.json().get("error", {})
+            code = error.get("code") if isinstance(error, dict) else None
+        except ValueError:
+            pass
+        if code == "upgrade_required":
+            detail = {"code": code, "message": "این مدل به پلن پولی FreeModel نیاز دارد؛ توکن‌های رایگان فقط مدل‌های رایگان را پوشش می‌دهند."}
+        elif code in {"tokens_exhausted", "plan_tokens_used", "key_token_limit_reached"}:
+            detail = {"code": code, "message": "سهمیهٔ توکن FreeModel تمام شده یا برای این مدل کافی نیست."}
+        else:
+            detail = {"code": code or "provider_error", "message": "FreeModel درخواست را نپذیرفت؛ دسترسی مدل، کلید و سهمیه را بررسی کن."}
+        raise HTTPException(status_code=status, detail=detail)
+    except httpx.HTTPError:
+        raise HTTPException(status_code=502, detail="FreeModel request failed; check the provider status and network")
 
 
 @app.get("/api/github/repos")
