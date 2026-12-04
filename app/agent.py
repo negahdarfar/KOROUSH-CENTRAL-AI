@@ -88,7 +88,7 @@ async def _chat_completion_with_free_failover(
     requested_model: str | None = None,
     timeout: float = 90,
 ) -> tuple[dict, httpx.Response, str]:
-    """Dispatch only to provider/model pairs with trusted free-plan evidence."""
+    """Dispatch only to provider/model pairs verified by the provider catalog and policy."""
     if llm.get("provider") == "freemodel":
         if not llm.get("api_key") or not llm.get("base_url"):
             raise RuntimeError("Inference blocked: configure FREEMODEL_API_KEY in the service environment")
@@ -113,7 +113,7 @@ async def _chat_completion_with_free_failover(
             requested_model=requested_model,
         )
         if not candidates:
-            raise RuntimeError("Inference blocked: no FreeModel model has trusted free-plan evidence")
+            raise RuntimeError("Inference blocked: the requested FreeModel model is not in the live account catalog")
 
         reservation_id = reserve_inference(repository, payload)
         try:
