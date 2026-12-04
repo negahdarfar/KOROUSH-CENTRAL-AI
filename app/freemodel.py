@@ -44,6 +44,12 @@ async def list_freemodel_models(base_url: str, api_key: str, *, refresh: bool = 
             )
             response.raise_for_status()
             payload = response.json()
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 403:
+            raise RuntimeError("FreeModel catalog access requires the models:read API-key scope") from exc
+        if exc.response.status_code == 401:
+            raise RuntimeError("FreeModel rejected the API key; verify that it is active") from exc
+        raise RuntimeError(f"FreeModel catalog request failed with HTTP {exc.response.status_code}") from exc
     except (httpx.HTTPError, ValueError) as exc:
         raise RuntimeError("Could not retrieve the FreeModel model catalog") from exc
 
