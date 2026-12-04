@@ -26,8 +26,16 @@ class AgentWorkflowInputError(ValueError):
 def validate_domain_workflow_input(payload: Any) -> dict:
     if not isinstance(payload, dict):
         raise AgentWorkflowInputError("workflow payload must be an object")
-    if set(payload) - {"domain", "evidence", "target_language"}:
+    allowed_fields = {"domain", "evidence", "target_language", "agent_id", "schema_version"}
+    if set(payload) - allowed_fields:
         raise AgentWorkflowInputError("workflow payload contains unsupported fields")
+    # Durable workers receive the normalized envelope produced by the first
+    # validation pass. Accept only the exact contract metadata we generate.
+    if payload.get("agent_id", "koroush.research-brief") != "koroush.research-brief":
+        raise AgentWorkflowInputError("workflow agent_id is invalid")
+    schema_version = payload.get("schema_version", 1)
+    if type(schema_version) is not int or schema_version != 1:
+        raise AgentWorkflowInputError("workflow schema_version is invalid")
     domain = payload.get("domain")
     if not isinstance(domain, str) or domain not in DOMAIN_LABELS:
         raise AgentWorkflowInputError("domain must be forex, youtube, ptc, nft or general")
